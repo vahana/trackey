@@ -87,7 +87,10 @@ var velocity = CGPoint.zero
 var lastPosted = CGPoint.zero
 var heldArrows = Set<UInt16>()
 var joyStartTime: CFAbsoluteTime = 0
-var shiftDown = false
+var leftShiftDown = false
+var rightShiftDown = false
+var leftButtonDown = false
+let syntheticMarker: Int64 = 0x54524B59
 let eventSource = CGEventSource(stateID: .hidSystemState)
 
 typealias SLSMainConnectionIDFn = @convention(c) () -> Int32
@@ -139,23 +142,44 @@ func screenBounds() -> CGRect {
 }
 
 func postMouseMove(to p: CGPoint) {
-    guard let event = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left) else { return }
+    let type: CGEventType = leftButtonDown ? .leftMouseDragged : .mouseMoved
+    guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return }
     event.flags = CGEventFlags()
     event.post(tap: .cghidEventTap)
 }
 
-func postClick(button: CGMouseButton) {
+func postMouseDown(button: CGMouseButton) {
     let loc = cursorLocation()
-    let downType: CGEventType = button == .left ? .leftMouseDown : .rightMouseDown
-    let upType: CGEventType = button == .left ? .leftMouseUp : .rightMouseUp
-    if let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: loc, mouseButton: button) {
-        down.flags = CGEventFlags()
-        down.post(tap: .cghidEventTap)
-    }
-    if let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: loc, mouseButton: button) {
-        up.flags = CGEventFlags()
-        up.post(tap: .cghidEventTap)
-    }
+    let type: CGEventType = button == .left ? .leftMouseDown : .rightMouseDown
+    guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
+    event.flags = CGEventFlags()
+    event.setIntegerValueField(.mouseEventClickState, value: 1)
+    event.post(tap: .cghidEventTap)
+}
+
+func postMouseUp(button: CGMouseButton) {
+    let loc = cursorLocation()
+    let type: CGEventType = button == .left ? .leftMouseUp : .rightMouseUp
+    guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
+    event.flags = CGEventFlags()
+    event.setIntegerValueField(.mouseEventClickState, value: 1)
+    event.post(tap: .cghidEventTap)
+}
+
+func postClick(button: CGMouseButton) {
+    postMouseDown(button: button)
+    postMouseUp(button: button)
+}
+
+func postCopy() {
+    guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 8, keyDown: true),
+          let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 8, keyDown: false) else { return }
+    down.flags = .maskCommand
+    up.flags = .maskCommand
+    down.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+    up.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
 }
 
 func resetGesture() {
@@ -293,10 +317,18 @@ func handleFlags(_ flags: CGEventFlags, code: UInt16) {
         modeActive = true
         suppressAll = true
         resetGesture()
+        leftShiftDown = shiftNow
+        rightShiftDown = shiftNow
         appDelegate?.setModeIndicator(true)
         print("[trackey] mode ON")
     } else if !chordDown && modeActive {
         modeActive = false
+        if leftButtonDown {
+            leftButtonDown = false
+            postMouseUp(button: .left)
+        }
+        leftShiftDown = shiftNow
+        rightShiftDown = shiftNow
         resetGesture()
         suppressAll = anyChordModifierHeld(flags)
         appDelegate?.setModeIndicator(false)
@@ -305,10 +337,30 @@ func handleFlags(_ flags: CGEventFlags, code: UInt16) {
         suppressAll = anyChordModifierHeld(flags)
         if !suppressAll { print("[trackey] restored") }
     }
-    if modeActive && code == 60 && shiftNow && !shiftDown {
-        postClick(button: .right)
+
+    if modeActive {
+        if code == 56 {
+            if shiftNow && !leftShiftDown {
+                leftShiftDown = true
+                if !leftButtonDown {
+                    leftButtonDown = true
+                    postMouseDown(button: .left)
+                }
+            } else if !shiftNow && leftShiftDown {
+                leftShiftDown = false
+                if leftButtonDown {
+                    leftButtonDown = false
+                    postMouseUp(button: .left)
+                    postCopy()
+                }
+            }
+        } else if code == 60 {
+            if shiftNow && !rightShiftDown {
+                postClick(button: .right)
+            }
+            rightShiftDown = shiftNow
+        }
     }
-    shiftDown = shiftNow
 }
 
 func handleKeyDown(_ event: CGEvent) {
@@ -331,7 +383,9 @@ func handleKeyDown(_ event: CGEvent) {
     }
 
     if code == 36 || code == 76 {
-        postClick(button: .left)
+        if !leftButtonDown {
+            postClick(button: .left)
+        }
         return
     }
 
@@ -350,6 +404,9 @@ func handleKeyDown(_ event: CGEvent) {
 }
 
 func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    if event.getIntegerValueField(.eventSourceUserData) == syntheticMarker {
+        return Unmanaged.passUnretained(event)
+    }
     switch type {
     case .flagsChanged:
         let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
@@ -433,6 +490,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var started = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu(title: "Trackey")
+        appMenu.addItem(withTitle: "Quit Trackey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Trackey")
@@ -476,6 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("[trackey]   roll fingers on letter keys  -> swipe desktop left/right")
             print("[trackey]   hold arrow keys             -> move mouse (speed ramps up while held)")
             print("[trackey]   enter                       -> left click")
+            print("[trackey]   hold left shift + arrows    -> drag select + copy")
             print("[trackey]   right shift                 -> right click")
             if slsManagedDisplaySetCurrentSpace == nil {
                 print("[trackey] warning: SkyLight space-switch API unavailable on this system; swipes will do nothing")
@@ -523,9 +589,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 var appDelegate: AppDelegate?
 
-let application = NSApplication.shared
-let delegate = AppDelegate()
-appDelegate = delegate
-application.delegate = delegate
-application.setActivationPolicy(.accessory)
-application.run()
+func runCLI() {
+    setlinebuf(stdout)
+    let promptOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(promptOptions)
+
+    guard setupTap() else {
+        print("[trackey] could not create event tap — grant Accessibility to your terminal, then rerun")
+        exit(1)
+    }
+    startTimer()
+
+    print("[trackey] running (cli)")
+    print("[trackey] hold ctrl+opt+cmd, then:")
+    print("[trackey]   roll fingers on letter keys  -> swipe desktop left/right")
+    print("[trackey]   hold arrow keys             -> move mouse (speed ramps up while held)")
+    print("[trackey]   enter                       -> left click")
+    print("[trackey]   hold left shift + arrows    -> drag select + copy")
+    print("[trackey]   right shift                 -> right click")
+    print("[trackey] swipe tuning: TRACKEY_SWIPE_THRESHOLD (0.8), TRACKEY_SWIPE_REARM (0.6), TRACKEY_TAU (0.08), TRACKEY_TICK (0.008)")
+    print("[trackey] joystick tuning: TRACKEY_JOY_BASE (140), TRACKEY_JOY_MAX (2200), TRACKEY_JOY_RAMP (0.6), TRACKEY_JOY_SMOOTH (0.2)")
+    print("[trackey] ctrl+c to quit")
+    if slsManagedDisplaySetCurrentSpace == nil {
+        print("[trackey] warning: SkyLight space-switch API unavailable; swipes will do nothing")
+    }
+
+    CFRunLoopRun()
+}
+
+func runApp() {
+    let application = NSApplication.shared
+    let delegate = AppDelegate()
+    appDelegate = delegate
+    application.delegate = delegate
+    application.setActivationPolicy(.regular)
+    application.run()
+}
+
+let cliMode = CommandLine.arguments.contains("--cli") || !Bundle.main.bundlePath.hasSuffix(".app")
+if cliMode {
+    runCLI()
+} else {
+    runApp()
+}
